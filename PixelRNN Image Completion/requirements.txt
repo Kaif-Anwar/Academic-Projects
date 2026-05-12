@@ -1,0 +1,11 @@
+streamlit
+pillow
+torch
+torchvision
+kagglehub
+albumentations
+scikit-image
+tqdm
+matplotlib
+
+

@@ -1,0 +1,589 @@
+# Copy this entire cell into a single Colab cell to train Diagonal PixelRNN and export checkpoints/best.pt
+
+import os, textwrap
+from pathlib import Path
+
+PROJECT_DIR = Path("/content/diagonal_pixelrnn_completion")
+PROJECT_DIR.mkdir(parents=True, exist_ok=True)
+os.chdir(PROJECT_DIR)
+
+!pip -q install --upgrade pip
+!pip -q install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+!pip -q install kagglehub pillow albumentations scikit-image tqdm matplotlib
+
+import kagglehub
+dataset_path = kagglehub.dataset_download("mug2971/bedroom-occluded-images")
+print("Path to dataset files:", dataset_path)
+
+from pathlib import Path as _P
+_P("models").mkdir(parents=True, exist_ok=True)
+_P("utils").mkdir(parents=True, exist_ok=True)
+_P("checkpoints").mkdir(parents=True, exist_ok=True)
+_P("runs").mkdir(parents=True, exist_ok=True)
+
+# Diagonal PixelRNN Model
+_P("models/diagonal_pixelrnn.py").write_text(textwrap.dedent(r"""
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class DiagonalLSTMBlock(nn.Module):
+    def __init__(self, in_channels: int, hidden_channels: int):
+        super().__init__()
+        self.input_proj = nn.Conv2d(in_channels, hidden_channels, kernel_size=1)
+        self.lstm = nn.LSTM(input_size=hidden_channels, hidden_size=hidden_channels, num_layers=1, batch_first=False)
+        self.output_proj = nn.Conv2d(hidden_channels, hidden_channels, kernel_size=1)
+
+    def forward(self, x):
+        # x: (B, C, H, W)
+        b, c, h, w = x.shape
+        x = self.input_proj(x)  # (B, Hc, H, W)
+        _, hc, _, _ = x.shape
+
+        # Process diagonally: for each diagonal, process from top-left to bottom-right
+        outputs = torch.zeros_like(x)
+        
+        for diag in range(h + w - 1):
+            # Get coordinates for this diagonal
+            coords = []
+            for i in range(h):
+                j = diag - i
+                if 0 <= j < w:
+                    coords.append((i, j))
+            
+            if not coords:
+                continue
+                
+            # Extract diagonal sequence
+            diag_feats = []
+            for i, j in coords:
+                diag_feats.append(x[:, :, i, j])  # (B, Hc)
+            
+            if diag_feats:
+                diag_tensor = torch.stack(diag_feats, dim=0)  # (seq_len, B, Hc)
+                
+                # Process with LSTM
+                lstm_out, _ = self.lstm(diag_tensor)  # (seq_len, B, Hc)
+                
+                # Put back to diagonal positions
+                for idx, (i, j) in enumerate(coords):
+                    outputs[:, :, i, j] = lstm_out[idx]  # (B, Hc)
+
+        # Apply output projection
+        outputs = self.output_proj(outputs)
+        return outputs
+
+class DiagonalPixelRNN(nn.Module):
+    def __init__(self, in_channels: int = 3, base_channels: int = 64, num_diagonal_blocks: int = 3):
+        super().__init__()
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_channels, base_channels, 3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(base_channels, base_channels, 3, padding=1),
+            nn.ReLU(inplace=True),
+        )
+
+        blocks = []
+        for _ in range(num_diagonal_blocks):
+            blocks.append(DiagonalLSTMBlock(base_channels, base_channels))
+            blocks.append(nn.ReLU(inplace=True))
+        self.diagonal_rnn = nn.Sequential(*blocks)
+
+        self.head = nn.Sequential(
+            nn.Conv2d(base_channels, base_channels, 1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(base_channels, 3, 1),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, x):
+        # x is the occluded image in [0,1]
+        feats = self.stem(x)
+        feats = self.diagonal_rnn(feats)
+        out = self.head(feats)
+        return out
+"""))
+
+# Dataset loader (same as before)
+_P("utils/dataset.py").write_text(textwrap.dedent(r"""
+from pathlib import Path
+from typing import List, Tuple
+from PIL import Image
+import numpy as np
+from torch.utils.data import Dataset
+import albumentations as A
+from albumentations.pytorch import ToTensorV2
+
+def _find_candidate_dirs(root: str):
+    '''
+    Find occluded and original image directories based on the specific dataset structure:
+    - train/occluded_images/ (contains occluded_bed_1.jpg, occluded_bed_2.jpg, ...)
+    - train/original_images/ (contains bed_1.jpg, bed_2.jpg, ...)
+    '''
+    root_p = Path(root)
+    
+    # First check if we're in the train folder
+    train_dir = root_p / "train"
+    if train_dir.exists():
+        occluded_dir = train_dir / "occluded_images"
+        original_dir = train_dir / "original_images"
+        if occluded_dir.exists() and original_dir.exists():
+            return occluded_dir, original_dir
+    
+    # Fallback: look for common patterns
+    names = [d.name.lower() for d in root_p.iterdir() if d.is_dir()]
+    occl_candidates = [n for n in names if 'occluded' in n or 'mask' in n or 'occl' in n]
+    orig_candidates = [n for n in names if 'original' in n or 'gt' in n or 'target' in n or 'unoccluded' in n or 'clean' in n]
+
+    occluded_dir = None
+    original_dir = None
+    if occl_candidates:
+        occluded_dir = root_p / occl_candidates[0]
+    if orig_candidates:
+        original_dir = root_p / orig_candidates[0]
+
+    if occluded_dir is None or original_dir is None:
+        for d in root_p.iterdir():
+            if not d.is_dir():
+                continue
+            subnames = [s.name.lower() for s in d.iterdir() if s.is_dir()]
+            occl_sub = [n for n in subnames if 'occluded' in n or 'mask' in n or 'occl' in n]
+            orig_sub = [n for n in subnames if 'original' in n or 'gt' in n or 'target' in n or 'unoccluded' in n or 'clean' in n]
+            if occl_sub and orig_sub:
+                occluded_dir = d / occl_sub[0]
+                original_dir = d / orig_sub[0]
+                break
+
+    if occluded_dir is None or original_dir is None:
+        occluded_dir = root_p
+        original_dir = root_p
+
+    return occluded_dir, original_dir
+
+def _to_rgb(img: Image.Image) -> Image.Image:
+    return img.convert("RGB") if img.mode != "RGB" else img
+
+def _match_pairs(occl_dir: Path, orig_dir: Path) -> List[Tuple[Path, Path]]:
+    '''
+    Match occluded and original images based on naming pattern:
+    - occluded_bed_1.jpg -> bed_1.jpg
+    - occluded_bed_2.jpg -> bed_2.jpg
+    etc.
+    '''
+    # Get all image files
+    occl_files = {p.stem.lower(): p for p in occl_dir.rglob("*") if p.suffix.lower() in [".png", ".jpg", ".jpeg"]}
+    orig_files = {p.stem.lower(): p for p in orig_dir.rglob("*") if p.suffix.lower() in [".png", ".jpg", ".jpeg"]}
+    
+    pairs = []
+    for occl_stem, occl_path in occl_files.items():
+        # Extract the base name by removing 'occluded_' prefix
+        if occl_stem.startswith('occluded_'):
+            base_name = occl_stem[9:]  # Remove 'occluded_' prefix
+            if base_name in orig_files:
+                pairs.append((occl_path, orig_files[base_name]))
+            else:
+                print(f"Warning: No matching original for {occl_stem}")
+        else:
+            print(f"Warning: Occluded file doesn't follow naming pattern: {occl_stem}")
+    
+    print(f"Found {len(pairs)} matching pairs")
+    return pairs
+
+class ImageCompletionDataset(Dataset):
+    def __init__(self, dataset_root: str, image_size: int = 64, train: bool = True):
+        self.dataset_root = dataset_root
+        self.image_size = image_size
+        occl_dir, orig_dir = _find_candidate_dirs(dataset_root)
+        print(f"Using occluded dir: {occl_dir}")
+        print(f"Using original dir: {orig_dir}")
+        
+        self.pairs = _match_pairs(occl_dir, orig_dir)
+
+        # Split into train/val
+        rng = np.random.RandomState(42)
+        rng.shuffle(self.pairs)
+        n = len(self.pairs)
+        split = int(0.9 * n)
+        self.pairs = self.pairs[:split] if train else self.pairs[split:]
+        
+        print(f"Dataset split: {'train' if train else 'val'} with {len(self.pairs)} images")
+
+        # Augmentations
+        aug_list = [A.Resize(image_size, image_size)]
+        if train:
+            aug_list = [
+                A.Resize(image_size, image_size),
+                A.HorizontalFlip(p=0.5),
+                A.RandomBrightnessContrast(p=0.25),
+                A.ColorJitter(p=0.25),
+            ]
+        self.aug = A.Compose(aug_list + [A.Normalize(), ToTensorV2()])
+
+    def __len__(self):
+        return len(self.pairs)
+
+    def __getitem__(self, idx):
+        occl_path, orig_path = self.pairs[idx]
+        occl = _to_rgb(Image.open(occl_path))
+        orig = _to_rgb(Image.open(orig_path))
+        occl = np.array(occl)
+        orig = np.array(orig)
+        data = self.aug(image=occl); occl_t = data["image"]
+        data2 = self.aug(image=orig); orig_t = data2["image"]
+        return occl_t, orig_t
+"""))
+
+# Training script with comprehensive metrics
+_P("train_diagonal.py").write_text(textwrap.dedent(r"""
+from pathlib import Path
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader
+from torchvision.utils import save_image
+from skimage.metrics import structural_similarity as ssim
+from skimage.metrics import peak_signal_noise_ratio as psnr
+from tqdm import tqdm
+import matplotlib.pyplot as plt
+
+from models.diagonal_pixelrnn import DiagonalPixelRNN
+from utils.dataset import ImageCompletionDataset
+
+class SSIM_L1_Loss(nn.Module):
+    def __init__(self, alpha=0.84):
+        super().__init__()
+        self.alpha = alpha
+        self.l1 = nn.L1Loss()
+
+    def forward(self, pred, target):
+        # L1 loss for stability
+        l1 = self.l1(pred, target)
+        return l1
+
+def compute_metrics_batch(pred, target):
+    pred_np = pred.detach().cpu().permute(0,2,3,1).numpy()
+    tgt_np = target.detach().cpu().permute(0,2,3,1).numpy()
+    
+    ssim_scores = []
+    psnr_scores = []
+    mse_scores = []
+    
+    for p, t in zip(pred_np, tgt_np):
+        try:
+            ssim_val = ssim(p, t, channel_axis=2, data_range=1.0)
+            psnr_val = psnr(t, p, data_range=1.0)
+            mse_val = np.mean((p - t) ** 2)
+        except:
+            ssim_val = 0.0
+            psnr_val = 0.0
+            mse_val = 1.0
+        
+        ssim_scores.append(ssim_val)
+        psnr_scores.append(psnr_val)
+        mse_scores.append(mse_val)
+    
+    return {
+        'ssim': float(np.mean(ssim_scores)) if ssim_scores else 0.0,
+        'psnr': float(np.mean(psnr_scores)) if psnr_scores else 0.0,
+        'mse': float(np.mean(mse_scores)) if mse_scores else 1.0
+    }
+
+def train(
+    dataset_root: str,
+    image_size: int = 64,
+    batch_size: int = 16,  # Smaller batch size for diagonal LSTM
+    epochs: int = 15,
+    lr: float = 1e-4,  # Lower learning rate for stability
+    num_workers: int = 2,
+    out_dir: str = "checkpoints",
+    samples_dir: str = "runs",
+):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    out_dir = Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True)
+    samples_dir = Path(samples_dir); samples_dir.mkdir(parents=True, exist_ok=True)
+
+    train_ds = ImageCompletionDataset(dataset_root, image_size=image_size, train=True)
+    val_ds = ImageCompletionDataset(dataset_root, image_size=image_size, train=False)
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
+
+    model = DiagonalPixelRNN(in_channels=3, base_channels=64, num_diagonal_blocks=3).to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=lr, betas=(0.9, 0.999))
+    criterion = SSIM_L1_Loss()
+    scaler = torch.cuda.amp.GradScaler(enabled=(device.type=='cuda'))
+
+    best_val = float("inf")
+    patience = 5
+    patience_left = patience
+    history_train_loss = []
+    history_val_loss = []
+    history_val_ssim = []
+    history_val_psnr = []
+    history_val_mse = []
+
+    print(f"Starting Diagonal PixelRNN training...")
+    print(f"Model parameters: {sum(p.numel() for p in model.parameters()):,}")
+    print(f"Device: {device}")
+
+    for epoch in range(1, epochs+1):
+        model.train()
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch}/{epochs} [train]")
+        train_loss = 0.0
+        for occl, orig in pbar:
+            occl = occl.to(device, non_blocking=True).float()
+            orig = orig.to(device, non_blocking=True).float()
+            opt.zero_grad(set_to_none=True)
+            with torch.cuda.amp.autocast(enabled=(device.type=='cuda')):
+                pred = model(occl)
+                loss = criterion(pred, orig)
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+            train_loss += loss.item() * occl.size(0)
+            pbar.set_postfix(loss=loss.item())
+        train_loss /= len(train_loader.dataset)
+        history_train_loss.append(float(train_loss))
+
+        model.eval()
+        val_loss = 0.0
+        val_metrics = {'ssim': 0.0, 'psnr': 0.0, 'mse': 0.0}
+        with torch.no_grad():
+            for occl, orig in val_loader:
+                occl = occl.to(device).float()
+                orig = orig.to(device).float()
+                pred = model(occl)
+                loss = criterion(pred, orig)
+                val_loss += loss.item() * occl.size(0)
+                
+                metrics = compute_metrics_batch(pred.clamp(0,1), orig.clamp(0,1))
+                val_metrics['ssim'] += metrics['ssim']
+                val_metrics['psnr'] += metrics['psnr']
+                val_metrics['mse'] += metrics['mse']
+        
+        val_loss /= len(val_loader.dataset)
+        val_metrics['ssim'] /= max(1, len(val_loader))
+        val_metrics['psnr'] /= max(1, len(val_loader))
+        val_metrics['mse'] /= max(1, len(val_loader))
+        
+        history_val_loss.append(float(val_loss))
+        history_val_ssim.append(float(val_metrics['ssim']))
+        history_val_psnr.append(float(val_metrics['psnr']))
+        history_val_mse.append(float(val_metrics['mse']))
+
+        with torch.no_grad():
+            occl, orig = next(iter(val_loader))
+            occl = occl.to(device).float()
+            orig = orig.to(device).float()
+            pred = model(occl).clamp(0,1)
+            grid = torch.cat([occl.clamp(0,1)[:8], pred[:8], orig[:8]], dim=0)
+            save_image(grid, samples_dir / f"epoch_{epoch:03d}_samples.png", nrow=8)
+
+        print(f"Epoch {epoch}: train_loss={train_loss:.4f} val_loss={val_loss:.4f} val_ssim={val_metrics['ssim']:.4f} val_psnr={val_metrics['psnr']:.2f} val_mse={val_metrics['mse']:.4f}")
+
+        if val_loss < best_val:
+            best_val = val_loss
+            patience_left = patience
+            torch.save({"model": model.state_dict()}, out_dir / "best.pt")
+        else:
+            patience_left -= 1
+            if patience_left <= 0:
+                print("Early stopping.")
+                break
+
+    torch.save({"model": model.state_dict()}, out_dir / "last.pt")
+    
+    # Final accuracy summary
+    final_ssim = history_val_ssim[-1] if history_val_ssim else 0.0
+    final_psnr = history_val_psnr[-1] if history_val_psnr else 0.0
+    final_mse = history_val_mse[-1] if history_val_mse else 1.0
+    best_ssim = max(history_val_ssim) if history_val_ssim else 0.0
+    best_psnr = max(history_val_psnr) if history_val_psnr else 0.0
+    
+    # Calculate accuracy percentages
+    ssim_accuracy = final_ssim * 100  # SSIM is already 0-1, convert to percentage
+    best_ssim_accuracy = best_ssim * 100
+    
+    # PSNR quality percentage (30dB+ is excellent, 20-30dB is good, <20dB is poor)
+    if final_psnr >= 30:
+        psnr_quality = "Excellent"
+        psnr_percentage = min(100, (final_psnr - 20) / 10 * 100)
+    elif final_psnr >= 20:
+        psnr_quality = "Good"
+        psnr_percentage = (final_psnr - 20) / 10 * 100
+    else:
+        psnr_quality = "Poor"
+        psnr_percentage = max(0, final_psnr / 20 * 100)
+    
+    if best_psnr >= 30:
+        best_psnr_quality = "Excellent"
+        best_psnr_percentage = min(100, (best_psnr - 20) / 10 * 100)
+    elif best_psnr >= 20:
+        best_psnr_quality = "Good"
+        best_psnr_percentage = (best_psnr - 20) / 10 * 100
+    else:
+        best_psnr_quality = "Poor"
+        best_psnr_percentage = max(0, best_psnr / 20 * 100)
+    
+    # Overall accuracy (weighted combination)
+    overall_accuracy = (ssim_accuracy * 0.6 + psnr_percentage * 0.4)
+    best_overall_accuracy = (best_ssim_accuracy * 0.6 + best_psnr_percentage * 0.4)
+    
+    print("\n" + "="*80)
+    print("DIAGONAL PIXELRNN TRAINING COMPLETE - FINAL ACCURACY METRICS")
+    print("="*80)
+    print(f"Best Validation Loss: {best_val:.4f}")
+    print(f"Final SSIM: {final_ssim:.4f} ({ssim_accuracy:.1f}%) | Best: {best_ssim:.4f} ({best_ssim_accuracy:.1f}%)")
+    print(f"Final PSNR: {final_psnr:.2f} dB ({psnr_quality}, {psnr_percentage:.1f}%) | Best: {best_psnr:.2f} dB ({best_psnr_quality}, {best_psnr_percentage:.1f}%)")
+    print(f"Final MSE: {final_mse:.4f}")
+    print("-" * 80)
+    print(f"🎯 OVERALL MODEL ACCURACY: {overall_accuracy:.1f}% (Best: {best_overall_accuracy:.1f}%)")
+    print("="*80)
+
+    # Save comprehensive charts
+    try:
+        # Loss curve
+        plt.figure(figsize=(10,6))
+        plt.plot(history_train_loss, label='Train Loss', linewidth=2, color='blue')
+        plt.plot(history_val_loss, label='Validation Loss', linewidth=2, color='red')
+        plt.xlabel('Epoch')
+        plt.ylabel('Loss (L1)')
+        plt.title('Diagonal PixelRNN - Training and Validation Loss')
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(samples_dir / 'diagonal_loss_curve.png', dpi=150, bbox_inches='tight')
+        plt.close()
+
+        # Accuracy metrics chart
+        plt.figure(figsize=(15,5))
+        
+        plt.subplot(1,3,1)
+        plt.plot(history_val_ssim, label='SSIM', color='blue', linewidth=2, marker='o', markersize=4)
+        plt.xlabel('Epoch')
+        plt.ylabel('SSIM')
+        plt.title('Structural Similarity Index')
+        plt.grid(True, alpha=0.3)
+        plt.legend()
+        
+        plt.subplot(1,3,2)
+        plt.plot(history_val_psnr, label='PSNR', color='green', linewidth=2, marker='s', markersize=4)
+        plt.xlabel('Epoch')
+        plt.ylabel('PSNR (dB)')
+        plt.title('Peak Signal-to-Noise Ratio')
+        plt.grid(True, alpha=0.3)
+        plt.legend()
+        
+        plt.subplot(1,3,3)
+        plt.plot(history_val_mse, label='MSE', color='red', linewidth=2, marker='^', markersize=4)
+        plt.xlabel('Epoch')
+        plt.ylabel('MSE')
+        plt.title('Mean Squared Error')
+        plt.grid(True, alpha=0.3)
+        plt.legend()
+        
+        plt.tight_layout()
+        plt.savefig(samples_dir / 'diagonal_accuracy_metrics.png', dpi=150, bbox_inches='tight')
+        plt.close()
+
+        # Combined comparison chart
+        plt.figure(figsize=(12,8))
+        plt.subplot(2,2,1)
+        plt.plot(history_train_loss, label='Train Loss', linewidth=2)
+        plt.plot(history_val_loss, label='Val Loss', linewidth=2)
+        plt.title('Loss Curves')
+        plt.xlabel('Epoch')
+        plt.ylabel('Loss')
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        
+        plt.subplot(2,2,2)
+        plt.plot(history_val_ssim, label='SSIM', linewidth=2, color='blue')
+        plt.title('SSIM Over Time')
+        plt.xlabel('Epoch')
+        plt.ylabel('SSIM')
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        
+        plt.subplot(2,2,3)
+        plt.plot(history_val_psnr, label='PSNR', linewidth=2, color='green')
+        plt.title('PSNR Over Time')
+        plt.xlabel('Epoch')
+        plt.ylabel('PSNR (dB)')
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        
+        plt.subplot(2,2,4)
+        plt.plot(history_val_mse, label='MSE', linewidth=2, color='red')
+        plt.title('MSE Over Time')
+        plt.xlabel('Epoch')
+        plt.ylabel('MSE')
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        
+        plt.tight_layout()
+        plt.savefig(samples_dir / 'diagonal_comprehensive_metrics.png', dpi=150, bbox_inches='tight')
+        plt.close()
+        
+        print(f"Charts saved to: {samples_dir}")
+    except Exception as e:
+        print('Plotting failed:', e)
+"""))
+
+# Train the diagonal model
+from importlib import reload
+import train_diagonal as train_mod
+reload(train_mod)
+
+train_mod.train(
+    dataset_root=dataset_path,
+    image_size=64,
+    batch_size=16,  # Smaller batch for diagonal LSTM
+    epochs=15,
+    lr=1e-4,  # Lower learning rate
+    num_workers=2,
+    out_dir="checkpoints",
+    samples_dir="runs",
+)
+
+# Auto-download trained weights and charts
+try:
+    from google.colab import files
+    # Best checkpoint
+    if Path('checkpoints/best.pt').exists():
+        files.download('checkpoints/best.pt')
+        print("Downloaded: best.pt")
+    
+    # Charts
+    if Path('runs/diagonal_loss_curve.png').exists():
+        files.download('runs/diagonal_loss_curve.png')
+        print("Downloaded: diagonal_loss_curve.png")
+    
+    if Path('runs/diagonal_accuracy_metrics.png').exists():
+        files.download('runs/diagonal_accuracy_metrics.png')
+        print("Downloaded: diagonal_accuracy_metrics.png")
+    
+    if Path('runs/diagonal_comprehensive_metrics.png').exists():
+        files.download('runs/diagonal_comprehensive_metrics.png')
+        print("Downloaded: diagonal_comprehensive_metrics.png")
+    
+    # Zip all results for convenience
+    import shutil
+    shutil.make_archive('diagonal_pixelrnn_results', 'zip', 'runs')
+    if Path('diagonal_pixelrnn_results.zip').exists():
+        files.download('diagonal_pixelrnn_results.zip')
+        print("Downloaded: diagonal_pixelrnn_results.zip (all charts and samples)")
+        
+except Exception as e:
+    print('Auto-download failed:', e)
+
+print("\n" + "="*70)
+print("DIAGONAL PIXELRNN TRAINING COMPLETE!")
+print("="*70)
+print("Downloaded files:")
+print("- best.pt (trained model)")
+print("- diagonal_loss_curve.png (loss chart)")
+print("- diagonal_accuracy_metrics.png (accuracy chart)")
+print("- diagonal_comprehensive_metrics.png (combined chart)")
+print("- diagonal_pixelrnn_results.zip (all results)")
+print("="*70)
+print("Place best.pt in checkpoints/ folder and run: streamlit run app.py")
